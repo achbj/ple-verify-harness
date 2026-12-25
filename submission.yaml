@@ -1,0 +1,20 @@
+name: ple-verify-harness
+# Development uses free Google AI Studio Gemini Helium (`gemini/gemini-helium`).
+# Before final submission, switch `model_api` to `google-cloud/gemini-4-neon`
+# (or `google-cloud/gemini-helium`) and set `MAX_MODEL_CALLS` to `"0"`.
+model_api: gemini/gemini-helium
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  REASONING_EFFORT: "xhigh"
+  MAX_OUTPUT_TOKENS: "65536"
+  COMPACT_AT_TOKENS: "280000"
+  MAX_MODEL_CALLS: "35"
+  ENABLE_BOOTSTRAP: "1"
+  ENABLE_VISION: "1"
+  ENABLE_VERIFIER: "1"
+  ENABLE_REVIEWER: "1"
+  REVIEWER_EFFORT: "high"
+  VISION_EFFORT: "medium"

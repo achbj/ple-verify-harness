@@ -1,0 +1,91 @@
+"""Tests for verify.py: deterministic checks, counterfactual snapshots, and review parsing."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import pathlib
+import sys
+import unittest
+import zipfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import tools  # noqa: E402
+import verify  # noqa: E402
+from tests.test_harness import FakeSession  # noqa: E402
+
+
+class VerifyTests(unittest.TestCase):
+  def test_deterministic_checks_catch_syntax_zip_and_empty_files(self) -> None:
+    session = FakeSession()
+    try:
+      tb = tools.ToolBox(session)
+      asyncio.run(tb.write_file("empty.txt", ""))
+      asyncio.run(tb.write_file("bad.py", "def broken(:\n  pass\n"))
+      asyncio.run(tb.write_file("good.json", '{"a": 1}'))
+
+      zpath = os.path.join(session.workdir, "submission.zip")
+      with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("calc.py", "x = (\n")
+      tb.state.add_touched(zpath)
+
+      report = asyncio.run(verify.run_deterministic_checks(tb))
+      self.assertFalse(report.ok)
+      joined = "\n".join(report.critical_issues)
+      self.assertIn("0 bytes", joined)
+      self.assertIn("bad.py: Python syntax error", joined)
+      self.assertIn("submission.zip:calc.py: Python syntax error", joined)
+    finally:
+      session.cleanup()
+
+  def test_counterfactual_snapshot_and_incumbent_restore(self) -> None:
+    session = FakeSession()
+    try:
+      tb = tools.ToolBox(session)
+      asyncio.run(tb.write_file("deliverable.txt", "version 1"))
+      snap = asyncio.run(verify.snapshot_counterfactual(tb, label="v1"))
+      self.assertTrue(snap["ok"])
+      self.assertEqual(len(snap["copied"]), 1)
+
+      chk = asyncio.run(
+          tb.checkpoint_incumbent(
+              label="feasible_v1",
+              files=["deliverable.txt"],
+              checks_passed=5,
+              checks_failed=0,
+              objective=100.0,
+              objective_direction="minimize",
+          )
+      )
+      self.assertIn("saved incumbent #1", chk)
+
+      # Overwrite deliverable with regressed content, then restore incumbent.
+      asyncio.run(tb.write_file("deliverable.txt", "broken optimization"))
+      inc = tb.state.best_feasible_incumbent()
+      self.assertIsNotNone(inc)
+      ok = asyncio.run(verify.restore_incumbent(tb, inc))
+      self.assertTrue(ok)
+      restored = asyncio.run(session.read_file("deliverable.txt")).decode("utf-8")
+      self.assertEqual(restored, "version 1")
+    finally:
+      session.cleanup()
+
+  def test_parse_review_verdict_variants(self) -> None:
+    ok, findings = verify.parse_review_verdict('{"status": "PASS", "findings": []}')
+    self.assertTrue(ok)
+    self.assertEqual(findings, [])
+
+    ok2, findings2 = verify.parse_review_verdict(
+        '```json\n{"status": "REVISE", "findings": ['
+        '{"severity": "minor", "artifact": "memo.md", "issue": "typo"},'
+        '{"severity": "critical", "artifact": "calc.xlsx", "issue": "voltage drop 4.8% > 3.0%", "action": "upsize feeder to 500 kcmil"}'
+        ']}\n```'
+    )
+    self.assertFalse(ok2)
+    self.assertEqual(len(findings2), 1)
+    self.assertIn("500 kcmil", findings2[0])
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -1,0 +1,491 @@
+# Copyright 2026 Google LLC and PLE Verify Harness Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Verification gates, counterfactual snapshots, world action checks, and independent review."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import shlex
+from typing import Any, Awaitable, Callable
+
+import tools
+
+EXCEL_ERRORS = (
+    "#REF!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#NAME?",
+    "#N/A",
+    "#NUM!",
+    "#NULL!",
+)
+
+PATH_CANDIDATE_RE = re.compile(r"(/(?:app|filesystem)/[^\s\"'`,;)]+)")
+
+
+@dataclasses.dataclass
+class VerificationReport:
+  """Results of zero token deterministic deliverable and state checks."""
+
+  ok: bool
+  critical_issues: list[str]
+  warnings: list[str]
+  files_checked: list[str]
+
+  def format_for_worker(self) -> str:
+    lines = ["Deterministic pre completion verification found concrete issues:"]
+    for i, issue in enumerate(self.critical_issues, 1):
+      lines.append(f"{i}. [CRITICAL] {issue}")
+    for w in self.warnings:
+      lines.append(f"- [WARNING] {w}")
+    lines.append(
+        "\nFix all critical issues, verify the affected files directly, then"
+        " provide your updated final summary."
+    )
+    return "\n".join(lines)
+
+
+def _extract_paths(obj: Any) -> list[str]:
+  found: list[str] = []
+  if isinstance(obj, str):
+    for match in PATH_CANDIDATE_RE.findall(obj):
+      if match not in found:
+        found.append(match)
+  elif isinstance(obj, dict):
+    for v in obj.values():
+      for p in _extract_paths(v):
+        if p not in found:
+          found.append(p)
+  elif isinstance(obj, list):
+    for item in obj:
+      for p in _extract_paths(item):
+        if p not in found:
+          found.append(p)
+  return found
+
+
+async def check_consequential_action(
+    toolbox: tools.ToolBox,
+    server_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    tier: str,
+) -> str | None:
+  """Pre action readiness gate for consequential world application mutations.
+
+  Returns an error string to block execution when a safeguard triggers, or None
+  when execution is permitted.
+  """
+  if tier != "consequential_action":
+    return None
+
+  fp = tools.action_fingerprint(server_name, tool_name, arguments)
+  existing = toolbox.state.actions.get(fp)
+  if existing is not None and existing.status in ("confirmed", "uncertain"):
+    return (
+        f"blocked (PRE ACTION GATE fp={fp}): `{server_name}__{tool_name}` with"
+        f" identical arguments already has status={existing.status}. Query"
+        " application history or sent records before taking further action to"
+        " avoid duplicate issuance."
+    )
+
+  # Check that any local container file paths referenced in the payload exist and are non empty.
+  candidate_paths = _extract_paths(arguments)
+  if candidate_paths:
+    probe_script = (
+        "import json, os, sys\n"
+        "paths = json.loads(sys.argv[1])\n"
+        "bad = []\n"
+        "for p in paths:\n"
+        "    if not os.path.exists(p):\n"
+        "        bad.append(f'{p}: missing')\n"
+        "    elif os.path.isfile(p) and os.path.getsize(p) == 0:\n"
+        "        bad.append(f'{p}: empty file')\n"
+        "print(json.dumps(bad))\n"
+    )
+    cmd = (
+        f"python3 -c {shlex.quote(probe_script)}"
+        f" {shlex.quote(json.dumps(candidate_paths))}"
+    )
+    res = await toolbox.session.exec(cmd, timeout_sec=15)
+    if res["exit_code"] == 0:
+      try:
+        bad = json.loads(res["output"].strip().splitlines()[-1])
+      except (ValueError, IndexError):
+        bad = []
+      if bad:
+        return (
+            "blocked (PRE ACTION GATE): referenced deliverable path(s) failed"
+            f" readiness check before `{server_name}__{tool_name}`: "
+            + "; ".join(bad)
+        )
+  return None
+
+
+async def snapshot_counterfactual(
+    toolbox: tools.ToolBox, label: str = "v1"
+) -> dict[str, Any]:
+  """Saves a counterfactual copy of touched files on first completion proposal."""
+  snap_dir = f"{tools.SCRATCH_ROOT}/counterfactual_{label}"
+  files = [f for f in toolbox.state.touched_files if not f.startswith(tools.SCRATCH_ROOT)]
+  script = r"""
+import json, os, shutil, sys
+
+snap_dir = sys.argv[1]
+files = json.loads(sys.argv[2])
+max_total = 50 * 1024 * 1024
+os.makedirs(snap_dir, exist_ok=True)
+copied, skipped, total = [], [], 0
+for p in files:
+    if not os.path.isfile(p):
+        skipped.append({"path": p, "reason": "missing"})
+        continue
+    sz = os.path.getsize(p)
+    if total + sz > max_total:
+        skipped.append({"path": p, "reason": "size_cap", "bytes": sz})
+        continue
+    dst = os.path.join(snap_dir, p.lstrip("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(p, dst)
+    copied.append({"path": p, "bytes": sz})
+    total += sz
+meta = {"snap_dir": snap_dir, "copied": copied, "skipped": skipped, "total_bytes": total}
+with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=2)
+print(json.dumps(meta))
+"""
+  cmd = (
+      f"python3 -c {shlex.quote(script)} {shlex.quote(snap_dir)}"
+      f" {shlex.quote(json.dumps(files))}"
+  )
+  res = await toolbox.session.exec(cmd, timeout_sec=60)
+  if res["exit_code"] != 0:
+    return {"ok": False, "error": res["output"][:300]}
+  try:
+    meta = json.loads(res["output"].strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"ok": False, "error": "invalid snapshot output"}
+  await toolbox.session.log(
+      json.dumps({"event": "counterfactual_snapshot", "label": label, **meta})
+  )
+  return {"ok": True, **meta}
+
+
+DETERMINISTIC_CHECK_SCRIPT = r"""
+import ast, io, json, os, shutil, sys, zipfile
+
+files = json.loads(sys.argv[1])
+EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+critical = []
+warnings = []
+checked = []
+
+def check_xlsx_bytes(label, raw):
+    try:
+        import openpyxl
+    except ImportError:
+        return
+    try:
+        wb_val = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+        wb_frm = openpyxl.load_workbook(io.BytesIO(raw), data_only=False, read_only=True)
+    except Exception as exc:
+        critical.append(f"{label}: invalid xlsx workbook ({exc})")
+        return
+    err_cells = []
+    uncached_formulas = 0
+    for sheet_name in wb_frm.sheetnames:
+        ws_f = wb_frm[sheet_name]
+        ws_v = wb_val[sheet_name]
+        for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
+            for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
+                if isinstance(vv, str) and any(e in vv for e in EXCEL_ERRORS):
+                    err_cells.append(f"{sheet_name}!R{r_idx}C{c_idx}={vv}")
+                if isinstance(vf, str) and vf.startswith("=") and vv is None:
+                    uncached_formulas += 1
+    wb_val.close()
+    wb_frm.close()
+    if err_cells:
+        critical.append(f"{label}: Excel formula error(s): {', '.join(err_cells[:10])}")
+    if uncached_formulas > 0:
+        lo = shutil.which("libreoffice") or shutil.which("soffice")
+        hint = " (libreoffice is available to recalculate and save cached values)" if lo else ""
+        warnings.append(f"{label}: {uncached_formulas} formula cell(s) have no cached evaluated value{hint}")
+
+def check_one(path):
+    if not os.path.exists(path):
+        critical.append(f"{path}: recorded deliverable no longer exists")
+        return
+    if not os.path.isfile(path):
+        return
+    sz = os.path.getsize(path)
+    checked.append(path)
+    if sz == 0:
+        critical.append(f"{path}: file is 0 bytes")
+        return
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".json":
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                json.load(fh)
+        except Exception as exc:
+            critical.append(f"{path}: invalid JSON ({exc})")
+    elif ext == ".py":
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                ast.parse(fh.read(), filename=path)
+        except SyntaxError as exc:
+            critical.append(f"{path}: Python syntax error line {exc.lineno}: {exc.msg}")
+    elif ext == ".xlsx":
+        with open(path, "rb") as fh:
+            check_xlsx_bytes(path, fh.read())
+    elif ext == ".docx":
+        try:
+            with zipfile.ZipFile(path) as zf:
+                bad = zf.testzip()
+                if bad is not None or "word/document.xml" not in zf.namelist():
+                    critical.append(f"{path}: corrupt docx archive")
+        except Exception as exc:
+            critical.append(f"{path}: invalid docx ({exc})")
+    elif ext == ".pdf":
+        with open(path, "rb") as fh:
+            head = fh.read(5)
+        if head != b"%PDF-":
+            critical.append(f"{path}: does not start with %PDF- header")
+    elif ext == ".ifc":
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(256)
+        if "ISO-10303-21" not in head:
+            critical.append(f"{path}: missing ISO-10303-21 IFC header")
+    elif ext == ".zip":
+        try:
+            with zipfile.ZipFile(path) as zf:
+                bad = zf.testzip()
+                names = zf.namelist()
+                if bad is not None:
+                    critical.append(f"{path}: corrupt zip member {bad}")
+                elif not names:
+                    critical.append(f"{path}: zip archive is empty")
+                else:
+                    for member in names:
+                        mext = os.path.splitext(member)[1].lower()
+                        if mext == ".xlsx":
+                            check_xlsx_bytes(f"{path}:{member}", zf.read(member))
+                        elif mext == ".json":
+                            try:
+                                json.loads(zf.read(member).decode("utf-8"))
+                            except Exception as exc:
+                                critical.append(f"{path}:{member}: invalid JSON ({exc})")
+                        elif mext == ".py":
+                            try:
+                                ast.parse(zf.read(member).decode("utf-8"), filename=member)
+                            except SyntaxError as exc:
+                                critical.append(f"{path}:{member}: Python syntax error line {exc.lineno}")
+        except Exception as exc:
+            critical.append(f"{path}: invalid zip ({exc})")
+
+for p in files:
+    check_one(p)
+
+print(json.dumps({"critical": critical, "warnings": warnings, "checked": checked}))
+"""
+
+
+async def run_deterministic_checks(
+    toolbox: tools.ToolBox,
+) -> VerificationReport:
+  """Runs zero token structural, syntax, Excel, and action register checks."""
+  files = [
+      f
+      for f in toolbox.state.touched_files
+      if not f.startswith(tools.SCRATCH_ROOT)
+  ]
+  critical: list[str] = []
+  warnings: list[str] = []
+  checked: list[str] = []
+
+  if files:
+    cmd = (
+        f"python3 -c {shlex.quote(DETERMINISTIC_CHECK_SCRIPT)}"
+        f" {shlex.quote(json.dumps(files))}"
+    )
+    res = await toolbox.session.exec(cmd, timeout_sec=60)
+    if res["exit_code"] == 0:
+      try:
+        parsed = json.loads(res["output"].strip().splitlines()[-1])
+        critical.extend(parsed.get("critical") or [])
+        warnings.extend(parsed.get("warnings") or [])
+        checked.extend(parsed.get("checked") or [])
+      except (ValueError, IndexError):
+        warnings.append("deterministic check output could not be parsed")
+    else:
+      warnings.append(f"deterministic check exited {res['exit_code']}")
+
+  for action in toolbox.state.actions.values():
+    if action.status == "uncertain":
+      critical.append(
+          f"world action `{action.server}__{action.tool}` (fp={action.fingerprint})"
+          " ended in UNCERTAIN state; inspect application history to verify"
+          " whether it persisted before finishing"
+      )
+
+  best = toolbox.state.best_feasible_incumbent()
+  if best and best.stale:
+    warnings.append(
+        f"feasible incumbent #{best.candidate_id} ({best.label}) was saved at"
+        f" evidence rev {best.evidence_revision} before newer evidence rev"
+        f" {toolbox.state.evidence_revision}; confirm checks still pass"
+    )
+
+  return VerificationReport(
+      ok=not critical,
+      critical_issues=critical,
+      warnings=warnings,
+      files_checked=checked,
+  )
+
+
+async def restore_incumbent(
+    toolbox: tools.ToolBox, inc: tools.IncumbentRecord
+) -> bool:
+  """Restores files from a verified incumbent snapshot back into place."""
+  script = (
+      "import json, os, shutil, sys\n"
+      "snap, files = sys.argv[1], json.loads(sys.argv[2])\n"
+      "for p in files:\n"
+      "    src = os.path.join(snap, p.lstrip('/'))\n"
+      "    if os.path.isfile(src):\n"
+      "        os.makedirs(os.path.dirname(p), exist_ok=True)\n"
+      "        shutil.copy2(src, p)\n"
+      "print('OK')\n"
+  )
+  cmd = (
+      f"python3 -c {shlex.quote(script)} {shlex.quote(inc.snapshot_dir)}"
+      f" {shlex.quote(json.dumps(inc.files))}"
+  )
+  res = await toolbox.session.exec(cmd, timeout_sec=60)
+  return res["exit_code"] == 0
+
+
+REVIEWER_SYSTEM = """You are an independent engineering reviewer auditing deliverables inside a Linux container (workdir: {workdir}).
+
+Rules:
+1. Do NOT create, edit, or mutate any files or world application state.
+2. Open the actual deliverables and source files directly. Never trust the worker's summary or re run the worker's script as proof; independently recompute key engineering quantities, check governing requirements, units, deliverable paths, file completeness, and world app state if MCP servers exist.
+3. Flag ONLY concrete, evidence backed critical gaps (wrong governing clause or revision, unit error, violated hard constraint, missing required deliverable or zip member, broken calculation, wrong recipient or missing world action). Ignore cosmetic nitpicks.
+4. When done, reply WITHOUT calling a tool using ONLY this JSON format:
+{{"status": "PASS", "findings": []}}
+or
+{{"status": "REVISE", "findings": [{{"severity": "critical", "artifact": "<path>", "issue": "<specific discrepancy with independent numbers/evidence>", "action": "<concrete fix>"}}]}}"""
+
+
+def parse_review_verdict(text: str) -> tuple[bool, list[str]]:
+  """Extracts `(passed, critical_findings)` from reviewer output."""
+  cleaned = (text or "").strip()
+  if not cleaned:
+    return True, []
+  match = re.search(r"\{.*\}", cleaned, flags=re.S)
+  if match:
+    try:
+      data = json.loads(match.group(0))
+      status = str(data.get("status", "")).upper()
+      findings_raw = data.get("findings") or []
+      critical: list[str] = []
+      for item in findings_raw:
+        if not isinstance(item, dict):
+          continue
+        sev = str(item.get("severity", "critical")).lower()
+        if sev in ("critical", "high", "blocker", ""):
+          art = item.get("artifact") or "deliverable"
+          issue = item.get("issue") or ""
+          act = item.get("action") or ""
+          if issue:
+            critical.append(
+                f"{art}: {issue}" + (f" | Fix: {act}" if act else "")
+            )
+      if status == "PASS" or not critical:
+        return True, []
+      return False, critical
+    except ValueError:
+      pass
+  if cleaned.strip("*_. \r\n\t").upper() == "PASS":
+    return True, []
+  return False, [cleaned[:2000]]
+
+
+async def run_independent_review(
+    toolbox: tools.ToolBox,
+    run_turn_fn: Callable[
+        [list[dict[str, Any]], list[dict[str, Any]], str], Awaitable[Any]
+    ],
+    parse_args_fn: Callable[[dict[str, Any]], dict[str, Any] | str],
+    visible_fn: Callable[[str], str],
+    task_instruction: str,
+    worker_summary: str,
+    max_turns: int = 8,
+) -> tuple[bool, list[str], str]:
+  """Runs one fresh context independent review using read only tools."""
+  read_only_names = {"bash", "read_file", "inspect_visual", "mcp_find", "mcp_call"}
+  review_tools = [
+      t
+      for t in toolbox.tools
+      if t.get("function", {}).get("name") in read_only_names
+      or (
+          t.get("function", {}).get("name") in toolbox.mcp
+          and toolbox.mcp[t["function"]["name"]][2] == "observation"
+      )
+  ]
+  prompt = (
+      "## Original Task\n"
+      f"{task_instruction}\n\n"
+      "## Worker Summary\n"
+      f"{worker_summary[:4000]}\n\n"
+      f"{toolbox.state.compact_summary()}\n\n"
+      "Audit the deliverables independently and return the JSON verdict."
+  )
+  messages: list[dict[str, Any]] = [
+      {
+          "role": "system",
+          "content": REVIEWER_SYSTEM.format(workdir=toolbox.session.workdir),
+      },
+      {"role": "user", "content": prompt},
+  ]
+
+  last_text = ""
+  for turn_idx in range(max_turns):
+    choice = "none" if turn_idx == max_turns - 1 else "auto"
+    reply = await run_turn_fn(messages, review_tools, choice)
+    arguments = [parse_args_fn(c) for c in reply.calls.values()]
+    if reply.text or reply.calls:
+      messages.append(reply.message())
+    text = visible_fn(reply.text)
+    if text:
+      last_text = text
+    if not reply.calls:
+      passed, findings = parse_review_verdict(last_text)
+      return passed, findings, last_text
+    for call, args in zip(reply.calls.values(), arguments):
+      result = (
+          await toolbox.dispatch(call["name"], args, read_only=True)
+          if isinstance(args, dict)
+          else args
+      )
+      messages.append(
+          {"role": "tool", "tool_call_id": call["id"], "content": result}
+      )
+
+  passed, findings = parse_review_verdict(last_text)
+  return passed, findings, last_text
