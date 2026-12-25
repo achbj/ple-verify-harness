@@ -67,6 +67,10 @@ UNSUPPORTED = re.compile(
     r" (allowed|permitted)|extra (inputs|fields)|unexpected",
     re.I,
 )
+DAILY_QUOTA_RE = re.compile(
+    r"RequestsPerDay|requests\s+per\s+day|daily\s+limit", re.I
+)
+RETRY_AFTER_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)s", re.I)
 
 CALL_FIELDS = {"index", "id", "type", "function"}
 FUNCTION_FIELDS = {"name", "arguments"}
@@ -92,12 +96,12 @@ MIN_OUTPUT = 1024
 UNREAD_KEEP = 600
 CONTEXT_MARGIN = 1024
 KEEP_RECENT_RESULTS = 10
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 120, 180, 240)
 
 WORKER_SYSTEM = """You are a licensed physical engineer completing a real project deliverable inside an isolated Linux container (working directory: {workdir}, no internet access).{mcp}
 
 Engineering operating rules:
-1. Read the full assignment and inspect the preflight workspace inventory before choosing a method. Identify governing documents, revision numbers, exceptions, and units.
+1. Read the full assignment and use the Preflight Workspace Inventory directly without repeating redundant directory walks. Import ONLY Python packages listed under `Python packages` unless you check first. Identify governing documents, revision numbers, exceptions, and units.
 2. Record critical governing limits, design values, units, and source locations with `record_evidence` as you confirm them so facts remain grounded across long sessions.
 3. Compute all quantities with Python code rather than mental math. Check units explicitly. Use `inspect_visual` on PDF plan sheets, CAD previews, drawings, and rendered deliverables whenever layout, callouts, or redlines matter.
 4. For constrained optimization problems, build a standalone Python check script from governing requirements, reach a verified feasible design first (zero hard constraint violations), save it with `checkpoint_incumbent`, and only then search for objective improvements (cost, weight, loss, clearance) without regressing feasibility.
@@ -924,6 +928,11 @@ class EngineeringAgent:
             str(exc), allow_compact=allow_compact and (messages is self.messages)
         ):
           continue
+        if exc.status_code == 429 and DAILY_QUOTA_RE.search(str(exc)):
+          await self.session.log(
+              f"daily quota exhausted ({str(exc)[:220]}); wrapping up cleanly"
+          )
+          raise OutOfTime(str(exc)[:220]) from exc
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure: Exception = exc
@@ -939,6 +948,9 @@ class EngineeringAgent:
       wait = next(waits, None)
       if wait is None:
         raise failure
+      hint = RETRY_AFTER_RE.search(str(failure))
+      if hint:
+        wait = max(wait, min(120, int(float(hint.group(1))) + 2))
       left = self.session.time_left()
       if left is not None and left - wait < reserve_sec:
         await self.session.log(
