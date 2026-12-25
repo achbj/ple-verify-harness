@@ -109,7 +109,7 @@ Engineering operating rules:
 2. Record critical governing limits, design values, units, and source locations with `record_evidence` as you confirm them so facts remain grounded across long sessions.
 3. Compute all quantities with Python code rather than mental math. Check units explicitly. Run short one off inspection scripts inline via `bash` (`python3 - << 'EOF'`) instead of spending two tool calls to write and execute temporary scripts. Use `inspect_visual` on PDF plan sheets, CAD previews, drawings, and rendered deliverables whenever layout, callouts, or redlines matter.
 4. For constrained optimization problems, build a standalone Python check script from governing requirements, reach a verified feasible design first (zero hard constraint violations), save it with `checkpoint_incumbent`, and only then search for objective improvements (cost, weight, loss, clearance) without regressing feasibility.
-5. Follow a deliverable first workflow: once core calculations pass, immediately write ONE self contained build script (avoid fragile cross script imports), syntax check and execute it in one bash call to generate every requested deliverable at the exact requested path (such as `submission.zip`), and call `checkpoint_incumbent` before spending extra calls on secondary sweeps or refinements. For `submission.zip` and `checks-judge` tasks, put complete technical justification inside the deliverable files, not only in the closing reply. For spreadsheets, confirm zero Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`).
+5. Follow a two phase deliverable first workflow: complete core analysis and write each required deliverable file incrementally (generating and zipping a working v1 at the exact requested path such as `submission.zip` within Phase 1 rather than holding all outputs inside one fragile monolithic script). Once v1 exists on disk, Phase 2 unlocks for optimization, `checkpoint_incumbent`, deterministic verification, and independent review. For `submission.zip` and `checks-judge` tasks, put complete technical justification inside the deliverable files, not only in the closing reply. For spreadsheets, confirm zero Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`).
 6. For world application tasks with MCP tools, inspect current application state before mutating it, verify recipients, IDs, and attachments before consequential actions, and query history after any timeout rather than blindly retrying.
 7. Before finishing, re open and inspect every deliverable. Reply without calling a tool with a concise engineering summary listing every deliverable path, key verified values, and confirmed world actions.
 8. Time budget: about {minutes} minutes remaining (tracked after tool results).{call_note}"""
@@ -605,7 +605,14 @@ class EngineeringAgent:
     self._recent_call_sigs: list[str] = []
     self._initial_time_left: float | None = None
     self._requested_deliverables: list[str] = []
-    self._pacing_stage: int = 0
+    self._phase1_call_target: int | None = (
+        max(12, int(cfg.max_model_calls * 0.42))
+        if cfg.max_model_calls > 0
+        else None
+    )
+    self._v1_unlocked: bool = False
+    self._last_phase1_interrupt_call: int = -100
+    self._world_pacing_sent: bool = False
 
     self.toolbox = tools.ToolBox(
         session=session,
@@ -632,7 +639,9 @@ class EngineeringAgent:
     self._requested_deliverables = verify.extract_requested_deliverables(
         self.session.instruction
     )
-    self._pacing_stage = 0
+    self._v1_unlocked = False
+    self._last_phase1_interrupt_call = -100
+    self._world_pacing_sent = False
     self.finish_margin = (
         float(self.cfg.finish_margin_sec)
         if left is None
@@ -640,12 +649,22 @@ class EngineeringAgent:
     )
     self.toolbox.finish_margin_sec = self.finish_margin
 
-    call_note = (
-        f" Call budget: at most {self.cfg.max_model_calls} model calls for this"
-        " run; batch inspections and prioritize high impact verification."
-        if self.cfg.max_model_calls > 0
-        else ""
-    )
+    if self.cfg.max_model_calls > 0 and self._requested_deliverables:
+      call_note = (
+          f" Phase 1 budget: {self._phase1_call_target} calls to write a"
+          " complete working v1 of every required deliverable on disk (Phase 2"
+          " unlocks additional calls for optimization, deterministic"
+          " verification, and independent review only after v1 deliverables"
+          " exist on disk)."
+      )
+    elif self.cfg.max_model_calls > 0:
+      call_note = (
+          f" Call budget: at most {self.cfg.max_model_calls} model calls for"
+          " this run; batch inspections and prioritize high impact"
+          " verification."
+      )
+    else:
+      call_note = ""
     self.messages = [
         {
             "role": "system",
@@ -811,7 +830,7 @@ class EngineeringAgent:
               {"role": "tool", "tool_call_id": call["id"], "content": result}
           )
 
-        await self._append_turn_status(turn_sigs)
+        await self._append_turn_status(turn_sigs, reply.calls.values())
         if self.prompt_tokens > self.compact_at():
           await self.compact()
     finally:
@@ -833,14 +852,15 @@ class EngineeringAgent:
     rem = self._calls_remaining()
     return rem is None or rem >= 8
 
-  async def _append_turn_status(self, turn_sigs: list[str]) -> None:
+  async def _append_turn_status(
+      self,
+      turn_sigs: list[str],
+      turn_calls: Any = (),
+  ) -> None:
     notes: list[str] = []
+    interrupt_msg: str | None = None
     left = self.session.time_left()
-    if left is not None:
-      notes.append(f"{int(left // 60)} min left")
     rem = self._calls_remaining()
-    if rem is not None:
-      notes.append(f"{rem} model calls left")
 
     call_frac = (
         self.telemetry.model_calls / float(self.cfg.max_model_calls)
@@ -858,48 +878,126 @@ class EngineeringAgent:
     )
     frac_used = max(call_frac, time_frac)
 
-    if not self.toolbox.state.trivial_task:
-      stage2 = frac_used >= 0.50 or (
-          left is not None and left <= max(900.0, self.finish_margin * 4.0)
-      )
-      stage1 = frac_used >= 0.35
-      if stage2:
-        missing = await verify.missing_requested_deliverables(
-            self.toolbox, self._requested_deliverables
+    if not self.toolbox.state.trivial_task and self._requested_deliverables:
+      if not self._v1_unlocked:
+        touched_hint = any(
+            any(
+                tok in (c.get("arguments") or "")
+                for tok in ("output/", "submission", ".zip", ".ifc", "solution.py")
+            )
+            for c in (turn_calls or ())
+            if isinstance(c, dict)
         )
-        if missing:
-          notes.append(
-              "HARD PACKAGING DEADLINE: required deliverable(s) STILL MISSING"
-              f" on disk: {', '.join(missing)}. Stop exploratory reads and"
-              " secondary sweeps immediately; write and execute ONE self"
-              " contained packaging script NOW so deliverables exist on disk"
-              " with budget left for verification and independent review"
-          )
-        elif rem is not None and rem <= 18:
-          notes.append(
-              "Deliverables exist on disk; finish verification and reply"
-              " without tools soon so deterministic checks and the independent"
-              " reviewer have budget to run"
-          )
-        self._pacing_stage = 2
-      elif stage1 and self._pacing_stage < 1:
-        missing = await verify.missing_requested_deliverables(
-            self.toolbox, self._requested_deliverables
+        p1_target = self._phase1_call_target
+        should_probe = (
+            touched_hint
+            or frac_used >= 0.25
+            or (p1_target is not None and self.telemetry.model_calls >= max(3, p1_target - 8))
         )
-        if missing or (
-            not self._requested_deliverables
-            and not self.toolbox.state.touched_files
+        missing = list(self._requested_deliverables)
+        if should_probe:
+          missing = await verify.missing_requested_deliverables(
+              self.toolbox, self._requested_deliverables
+          )
+          if not missing:
+            self._v1_unlocked = True
+            await self.session.log(
+                f"phase2_unlocked at model_call={self.telemetry.model_calls}"
+            )
+            if left is not None:
+              notes.append(f"{int(left // 60)} min left")
+            if rem is not None:
+              notes.append(f"{rem} total calls left")
+            notes.append(
+                "PHASE 2 UNLOCKED: v1 deliverables exist on disk; run"
+                " optimization, checkpoint_incumbent, deterministic"
+                " verification, and independent review"
+            )
+
+        if not self._v1_unlocked:
+          names = ", ".join(
+              os.path.basename(p) for p in self._requested_deliverables
+          )
+          if p1_target is not None:
+            p1_rem = max(0, p1_target - self.telemetry.model_calls)
+            notes.append(
+                f"PHASE 1 (v1 deliverable): {p1_rem} calls left to write"
+                f" {names} on disk"
+            )
+          elif self._initial_time_left and left is not None:
+            p1_min_rem = max(
+                0, int((left - self._initial_time_left * 0.55) // 60)
+            )
+            notes.append(
+                f"PHASE 1 (v1 deliverable): {p1_min_rem} min left before"
+                f" mandatory v1 packaging of {names}"
+            )
+
+          phase1_expired = (
+              (p1_target is not None and self.telemetry.model_calls >= p1_target)
+              or frac_used >= 0.45
+              or (
+                  left is not None
+                  and left <= max(900.0, self.finish_margin * 4.0)
+              )
+          )
+          if (
+              phase1_expired
+              and missing
+              and (self.telemetry.model_calls - self._last_phase1_interrupt_call) >= 6
+          ):
+            self._last_phase1_interrupt_call = self.telemetry.model_calls
+            interrupt_msg = (
+                "PHASE 1 PACKAGING INTERRUPT: Your Phase 1 budget has expired"
+                " and required deliverable(s) STILL DO NOT EXIST on disk:\n"
+                + "\n".join(f"- {p}" for p in missing)
+                + "\n\nSTOP all further source exploration, parameter sweeps,"
+                " or secondary verification scripts immediately.\n"
+                "On your VERY NEXT TURN:\n"
+                "1. Generate each missing deliverable file incrementally (do"
+                " not hold all deliverables inside one fragile giant script so"
+                " a single syntax or library error never blocks creating the"
+                " archive).\n"
+                f"2. Write and verify {', '.join(missing)} exists and is"
+                " non-empty on disk.\n"
+                "Phase 2 (additional budget for optimization, deterministic"
+                " verification, and independent review) unlocks ONLY after"
+                " these file(s) exist on disk."
+            )
+      else:
+        if left is not None:
+          notes.append(f"{int(left // 60)} min left")
+        if rem is not None:
+          notes.append(f"{rem} model calls left")
+          if rem <= 18:
+            notes.append(
+                "Deliverables exist on disk; finish verification and reply"
+                " without tools soon so deterministic checks and independent"
+                " review have budget to run"
+            )
+          if rem <= 8:
+            notes.append("FINAL RESERVE: reply without tools now")
+    else:
+      if left is not None:
+        notes.append(f"{int(left // 60)} min left")
+      if rem is not None:
+        notes.append(f"{rem} model calls left")
+      if not self.toolbox.state.trivial_task:
+        if (
+            not self._world_pacing_sent
+            and (frac_used >= 0.60 or (rem is not None and rem <= 30))
         ):
-          notes.append(
-              "PACING MILESTONE: move from exploration to generating a complete"
-              " working v1 of every required deliverable on disk now and call"
-              " checkpoint_incumbent once feasible"
+          self._world_pacing_sent = True
+          interrupt_msg = (
+              "PACING CHECKPOINT: You have used 60% of your budget. Prioritize"
+              " writing required deliverables and completing confirmed world"
+              " application actions now so deterministic verification and"
+              " independent review have budget to run."
           )
-        self._pacing_stage = 1
-      if rem is not None and rem <= 8:
-        notes.append(
-            "FINAL RESERVE: finish packaging and reply without tools now"
-        )
+        if rem is not None and rem <= 8:
+          notes.append(
+              "FINAL RESERVE: wrap up deliverables and reply without tools now"
+          )
 
     sig = "|".join(turn_sigs)
     self._recent_call_sigs.append(sig)
@@ -917,6 +1015,8 @@ class EngineeringAgent:
 
     if notes and self.messages and self.messages[-1]["role"] == "tool":
       self.messages[-1]["content"] += "\n[" + " | ".join(notes) + "]"
+    if interrupt_msg:
+      self.messages.append({"role": "user", "content": interrupt_msg})
 
   async def _run_review(self, worker_summary: str) -> tuple[bool, list[str]]:
     async def review_turn(

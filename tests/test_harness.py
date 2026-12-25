@@ -436,23 +436,28 @@ class HarnessContractTests(unittest.TestCase):
       agent.messages = [
           {"role": "tool", "tool_call_id": "t1", "content": "ok"}
       ]
-      # At 36% call budget with missing deliverable -> Stage 1 pacing milestone fires.
-      agent.telemetry.model_calls = 36
+      # During Phase 1 with missing deliverable -> hides total cap and counts down to Phase 1 target (42).
+      agent.telemetry.model_calls = 30
       asyncio.run(agent._append_turn_status(["bash:aaa"]))
-      self.assertIn("PACING MILESTONE", agent.messages[-1]["content"])
+      self.assertIn("PHASE 1 (v1 deliverable): 12 calls left", agent.messages[-1]["content"])
+      self.assertNotIn("70 model calls left", agent.messages[-1]["content"])
 
-      # At 52% call budget with still missing deliverable -> Stage 2 hard packaging deadline fires.
+      # When Phase 1 target expires (call 42) -> injects explicit role=user interrupt.
       agent.messages.append({"role": "tool", "tool_call_id": "t2", "content": "ok"})
-      agent.telemetry.model_calls = 52
+      agent.telemetry.model_calls = 42
       asyncio.run(agent._append_turn_status(["bash:bbb"]))
-      self.assertIn("HARD PACKAGING DEADLINE", agent.messages[-1]["content"])
+      self.assertEqual(agent.messages[-1]["role"], "user")
+      self.assertIn("PHASE 1 PACKAGING INTERRUPT", agent.messages[-1]["content"])
 
-      # Once deliverable file exists and is non empty -> deadline alert clears.
+      # Once deliverable file exists and is non empty -> Phase 2 unlocks with full remaining calls!
       pathlib.Path(agent._requested_deliverables[0]).write_bytes(b"PK\x05\x06" + b"\x00" * 18)
       agent.messages.append({"role": "tool", "tool_call_id": "t3", "content": "ok"})
-      agent.telemetry.model_calls = 53
+      agent.telemetry.model_calls = 45
       asyncio.run(agent._append_turn_status(["bash:ccc"]))
-      self.assertNotIn("HARD PACKAGING DEADLINE", agent.messages[-1]["content"])
+      self.assertTrue(agent._v1_unlocked)
+      self.assertEqual(agent.messages[-1]["role"], "tool")
+      self.assertIn("PHASE 2 UNLOCKED", agent.messages[-1]["content"])
+      self.assertIn("55 total calls left", agent.messages[-1]["content"])
     finally:
       session.cleanup()
 
