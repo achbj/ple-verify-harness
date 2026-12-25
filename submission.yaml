@@ -1,23 +1,24 @@
 name: ple-verify-harness
-# Development uses free Google AI Studio models (`gemini/gemma-4-31b-it`,
-# `gemini/gemini-3.5-flash`, and `gemini/gemini-helium` within free quotas).
+# Development uses free Google AI Studio models (`gemini/gemini-3.6-flash`,
+# `gemini/gemini-3.1-flash-lite`, `gemini/gemma-4-31b-it`, and
+# `gemini/gemini-helium` within free quotas).
 # Before final submission, switch `model_api` to `google-cloud/gemini-4-neon`
 # (or `google-cloud/gemini-helium`), set `REASONING_EFFORT` to `"xhigh"`,
 # `MAX_OUTPUT_TOKENS` to `"65536"`, `COMPACT_AT_TOKENS` to `"280000"`, and
 # `MAX_MODEL_CALLS` to `"0"`.
-model_api: gemini/gemma-4-31b-it
+model_api: gemini/gemini-3.6-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  REASONING_EFFORT: ""
-  MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "90000"
+  REASONING_EFFORT: "high"
+  MAX_OUTPUT_TOKENS: "65536"
+  COMPACT_AT_TOKENS: "250000"
   MAX_MODEL_CALLS: "25"
   ENABLE_BOOTSTRAP: "1"
   ENABLE_VISION: "1"
   ENABLE_VERIFIER: "1"
   ENABLE_REVIEWER: "1"
-  REVIEWER_EFFORT: ""
-  VISION_EFFORT: ""
+  REVIEWER_EFFORT: "high"
+  VISION_EFFORT: "medium"

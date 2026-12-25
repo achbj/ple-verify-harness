@@ -70,6 +70,9 @@ UNSUPPORTED = re.compile(
 DAILY_QUOTA_RE = re.compile(
     r"RequestsPerDay|requests\s+per\s+day|daily\s+limit", re.I
 )
+TPM_LIMIT_RE = re.compile(
+    r"input_token_count.*?limit:\s*(\d+)", re.I | re.S
+)
 RETRY_AFTER_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)s", re.I)
 
 CALL_FIELDS = {"index", "id", "type", "function"}
@@ -173,7 +176,13 @@ class Config:
   @classmethod
   def from_env(cls) -> Config:
     model = os.environ.get("MODEL_NAME", "")
-    effort = os.environ.get("REASONING_EFFORT") or default_effort(model)
+    raw_effort = os.environ.get("REASONING_EFFORT")
+    if raw_effort is None:
+      effort = default_effort(model)
+    elif raw_effort.strip().lower() in ("none", "off", "false", "0", ""):
+      effort = ""
+    else:
+      effort = raw_effort.strip()
     max_out = int(
         os.environ.get("MAX_OUTPUT_TOKENS") or default_max_output(model)
     )
@@ -185,8 +194,18 @@ class Config:
         base_url=os.environ.get("MODEL_BASE_URL"),
         api_key=os.environ.get("MODEL_API_KEY") or "none",
         effort=effort,
-        reviewer_effort=os.environ.get("REVIEWER_EFFORT") or "high",
-        vision_effort=os.environ.get("VISION_EFFORT") or "medium",
+        reviewer_effort=(
+            ""
+            if (os.environ.get("REVIEWER_EFFORT") or "").strip().lower()
+            in ("none", "off", "false", "0")
+            else (os.environ.get("REVIEWER_EFFORT") or "high")
+        ),
+        vision_effort=(
+            ""
+            if (os.environ.get("VISION_EFFORT") or "").strip().lower()
+            in ("none", "off", "false", "0")
+            else (os.environ.get("VISION_EFFORT") or "medium")
+        ),
         max_output_tokens=max_out,
         compact_at_tokens=compact_at,
         max_model_calls=int(os.environ.get("MAX_MODEL_CALLS", "0")),
@@ -244,10 +263,10 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
 
 
 def visible(text: str) -> str:
-  """Strips inline `<think>...</think>` and `<thought>...</thought>` blocks."""
-  return re.sub(
-      r"<(think|thought)>.*?(</\1>|$)", "", text or "", flags=re.S
-  ).strip()
+  """Strips inline `<think>...</think>`, `<thought>...</thought>`, and orphan tags."""
+  cleaned = re.sub(r"<(think|thought)>.*?(</\1>|$)", "", text or "", flags=re.S)
+  cleaned = re.sub(r"</?(think|thought)>", "", cleaned)
+  return cleaned.strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -933,6 +952,16 @@ class EngineeringAgent:
               f"daily quota exhausted ({str(exc)[:220]}); wrapping up cleanly"
           )
           raise OutOfTime(str(exc)[:220]) from exc
+        if exc.status_code == 429:
+          tpm_match = TPM_LIMIT_RE.search(str(exc))
+          if (
+              tpm_match
+              and allow_compact
+              and messages is self.messages
+              and self.estimate_prompt_tokens() > int(int(tpm_match.group(1)) * 0.8)
+          ):
+            await self.compact(force=True)
+            self.cut_unread()
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure: Exception = exc

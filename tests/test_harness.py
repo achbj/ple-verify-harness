@@ -218,6 +218,7 @@ class HarnessContractTests(unittest.TestCase):
     self.assertEqual(
         harness.visible("<thought>reasoning here</thought>OK"), "OK"
     )
+    self.assertEqual(harness.visible("</thought></thought>Final"), "Final")
 
   def test_claude_cache_markers_non_mutating(self) -> None:
     msgs = [
