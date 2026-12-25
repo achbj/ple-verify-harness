@@ -6,16 +6,16 @@ name: ple-verify-harness
 # (or `google-cloud/gemini-helium`), set `REASONING_EFFORT` to `"xhigh"`,
 # `MAX_OUTPUT_TOKENS` to `"65536"`, `COMPACT_AT_TOKENS` to `"280000"`, and
 # `MAX_MODEL_CALLS` to `"0"`.
-model_api: gemini/gemini-3.6-flash
+model_api: gemini/gemini-3.1-flash-lite
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
-  MAX_OUTPUT_TOKENS: "65536"
-  COMPACT_AT_TOKENS: "250000"
-  MAX_MODEL_CALLS: "25"
+  MAX_OUTPUT_TOKENS: "32000"
+  COMPACT_AT_TOKENS: "180000"
+  MAX_MODEL_CALLS: "60"
   ENABLE_BOOTSTRAP: "1"
   ENABLE_VISION: "1"
   ENABLE_VERIFIER: "1"

@@ -35,6 +35,104 @@ EXCEL_ERRORS = (
 )
 
 PATH_CANDIDATE_RE = re.compile(r"(/(?:app|filesystem)/[^\s\"'`,;)]+)")
+DELIVERABLE_EXT_RE = re.compile(
+    r"(/(?:app|filesystem)/[^\s\"'`,;)\]]+\.(?:zip|py|ifc|xlsx|docx|pdf|dxf|json|csv|md|txt|yaml|yml))"
+)
+
+
+def extract_requested_deliverables(instruction: str) -> list[str]:
+  """Extracts explicit deliverable target paths named in the task instruction."""
+  found: list[str] = []
+  for match in DELIVERABLE_EXT_RE.finditer(instruction or ""):
+    path = match.group(1).rstrip(".")
+    # Check nearby context for delivery/output intent rather than input reads.
+    start = max(0, match.start() - 100)
+    ctx = (instruction or "")[start : match.start()].lower()
+    if (
+        "/output/" in path
+        or "/submission/" in path
+        or path.endswith("submission.zip")
+        or any(
+            k in ctx
+            for k in (
+                "write ",
+                "deliver",
+                "output ",
+                "save ",
+                "submit",
+                "create ",
+                "produce ",
+                "export ",
+                "generate ",
+            )
+        )
+    ):
+      if path not in found:
+        found.append(path)
+  return found
+
+
+DISCOVER_MODIFIED_SCRIPT = r"""
+import json, os, sys
+
+marker = sys.argv[1]
+explicit = json.loads(sys.argv[2])
+try:
+    start_mtime = os.path.getmtime(marker)
+except OSError:
+    start_mtime = 0.0
+
+SKIP = {".git", "node_modules", "__pycache__", ".venv", ".apps_data", ".cache"}
+roots = []
+for cand in [os.getcwd(), "/filesystem", "/app/output", "/app/files"]:
+    if os.path.isdir(cand):
+        rp = os.path.realpath(cand)
+        if rp not in [os.path.realpath(r) for r in roots]:
+            roots.append(cand)
+
+found = set(explicit)
+if start_mtime > 0.0:
+    for root in roots:
+        for cur, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in SKIP]
+            for fn in names:
+                if fn.startswith(".") or fn.endswith(".pyc"):
+                    continue
+                p = os.path.join(cur, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_mtime >= start_mtime - 0.5:
+                    found.add(p)
+
+print(json.dumps(sorted(found)))
+"""
+
+
+async def discover_deliverable_files(toolbox: tools.ToolBox) -> list[str]:
+  """Finds files written via write_file/edit_file OR created inside bash since task start."""
+  explicit = [
+      f
+      for f in toolbox.state.touched_files
+      if not f.startswith(tools.SCRATCH_ROOT)
+  ]
+  cmd = (
+      f"python3 -c {shlex.quote(DISCOVER_MODIFIED_SCRIPT)}"
+      f" {shlex.quote(toolbox.state.start_marker_path)}"
+      f" {shlex.quote(json.dumps(explicit))}"
+  )
+  res = await toolbox.session.exec(cmd, timeout_sec=30)
+  if res["exit_code"] == 0:
+    try:
+      discovered = json.loads(res["output"].strip().splitlines()[-1])
+      if isinstance(discovered, list):
+        return [
+            p for p in discovered if isinstance(p, str) and not p.startswith(tools.SCRATCH_ROOT)
+        ]
+    except (ValueError, IndexError):
+      pass
+  return explicit
 
 
 @dataclasses.dataclass
@@ -139,9 +237,9 @@ async def check_consequential_action(
 async def snapshot_counterfactual(
     toolbox: tools.ToolBox, label: str = "v1"
 ) -> dict[str, Any]:
-  """Saves a counterfactual copy of touched files on first completion proposal."""
+  """Saves a counterfactual copy of modified deliverables on first completion proposal."""
   snap_dir = f"{tools.SCRATCH_ROOT}/counterfactual_{label}"
-  files = [f for f in toolbox.state.touched_files if not f.startswith(tools.SCRATCH_ROOT)]
+  files = await discover_deliverable_files(toolbox)
   script = r"""
 import json, os, shutil, sys
 
@@ -307,12 +405,12 @@ print(json.dumps({"critical": critical, "warnings": warnings, "checked": checked
 async def run_deterministic_checks(
     toolbox: tools.ToolBox,
 ) -> VerificationReport:
-  """Runs zero token structural, syntax, Excel, and action register checks."""
-  files = [
-      f
-      for f in toolbox.state.touched_files
-      if not f.startswith(tools.SCRATCH_ROOT)
-  ]
+  """Runs zero token structural, syntax, Excel, target path, and action register checks."""
+  files = await discover_deliverable_files(toolbox)
+  requested = extract_requested_deliverables(toolbox.session.instruction)
+  for req in requested:
+    if req not in files:
+      files.append(req)
   critical: list[str] = []
   warnings: list[str] = []
   checked: list[str] = []

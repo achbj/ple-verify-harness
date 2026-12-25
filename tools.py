@@ -271,6 +271,7 @@ class ProjectState:
     self.saved_images: list[str] = []
     self.bootstrap_summary: str = ""
     self.trivial_task: bool = False
+    self.start_marker_path: str = f"{SCRATCH_ROOT}/.task_start"
 
   def add_touched(self, path: str) -> None:
     if path.startswith(SCRATCH_ROOT):
@@ -614,6 +615,8 @@ bins = ["pdftoppm", "pdfinfo", "libreoffice", "soffice", "gs", "unzip", "python3
 available_bins = [b for b in bins if shutil.which(b)]
 
 os.makedirs("/tmp/_harness", exist_ok=True)
+with open("/tmp/_harness/.task_start", "w", encoding="utf-8") as fh:
+    fh.write("start\n")
 summary = {
     "roots": roots,
     "total_files": total_files,

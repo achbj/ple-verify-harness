@@ -86,6 +86,28 @@ class VerifyTests(unittest.TestCase):
     self.assertEqual(len(findings2), 1)
     self.assertIn("500 kcmil", findings2[0])
 
+  def test_extract_requested_deliverables_and_bash_created_files(self) -> None:
+    inst = (
+        "Read /filesystem/proj/task.md first; write your deliverable to"
+        " /filesystem/proj/output/submission.zip and also check"
+        " /app/files/site/submission/model.ifc."
+    )
+    reqs = verify.extract_requested_deliverables(inst)
+    self.assertIn("/filesystem/proj/output/submission.zip", reqs)
+    self.assertIn("/app/files/site/submission/model.ifc", reqs)
+    self.assertNotIn("/filesystem/proj/task.md", reqs)
+
+    session = FakeSession(
+        instruction="Write your deliverable to /filesystem/missing/output/submission.zip."
+    )
+    try:
+      tb = tools.ToolBox(session)
+      report = asyncio.run(verify.run_deterministic_checks(tb))
+      self.assertFalse(report.ok)
+      self.assertIn("submission.zip", "\n".join(report.critical_issues))
+    finally:
+      session.cleanup()
+
 
 if __name__ == "__main__":
   unittest.main()

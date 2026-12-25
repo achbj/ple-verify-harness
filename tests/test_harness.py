@@ -232,7 +232,7 @@ class HarnessContractTests(unittest.TestCase):
 
   def test_stream_cut_retries_without_executing_partial_tool(self) -> None:
     session = FakeSession(
-        instruction="Write /app/out.json and verify it thoroughly with code." * 8
+        instruction="Write result.json and verify it thoroughly with code." * 8
     )
     try:
       out_path = os.path.join(session.workdir, "result.json")
