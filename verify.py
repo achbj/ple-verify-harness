@@ -305,19 +305,29 @@ def check_xlsx_bytes(label, raw):
         return
     err_cells = []
     uncached_formulas = 0
+    populated_sheets = {}
     for sheet_name in wb_frm.sheetnames:
         ws_f = wb_frm[sheet_name]
         ws_v = wb_val[sheet_name]
+        non_empty_rows = 0
         for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
+            if any(v is not None and str(v).strip() != "" for v in row_f):
+                non_empty_rows += 1
             for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
                 if isinstance(vv, str) and any(e in vv for e in EXCEL_ERRORS):
                     err_cells.append(f"{sheet_name}!R{r_idx}C{c_idx}={vv}")
                 if isinstance(vf, str) and vf.startswith("=") and vv is None:
                     uncached_formulas += 1
+        populated_sheets[sheet_name] = non_empty_rows
     wb_val.close()
     wb_frm.close()
     if err_cells:
         critical.append(f"{label}: Excel formula error(s): {', '.join(err_cells[:10])}")
+    empty_sheets = [s for s, n in populated_sheets.items() if n <= 1]
+    if empty_sheets and len(populated_sheets) > 0:
+        critical.append(
+            f"{label}: workbook sheet(s) appear empty or header only (<=1 populated row): {', '.join(empty_sheets[:8])}"
+        )
     if uncached_formulas > 0:
         lo = shutil.which("libreoffice") or shutil.which("soffice")
         hint = " (libreoffice is available to recalculate and save cached values)" if lo else ""
@@ -378,6 +388,10 @@ def check_one(path):
                 elif not names:
                     critical.append(f"{path}: zip archive is empty")
                 else:
+                    if any(m.startswith(("filesystem/", "app/")) for m in names):
+                        warnings.append(
+                            f"{path}: zip members include absolute style container prefixes ({names[0]}); verify whether deliverables belong at the zip root"
+                        )
                     for member in names:
                         mext = os.path.splitext(member)[1].lower()
                         if mext == ".xlsx":
@@ -482,9 +496,10 @@ REVIEWER_SYSTEM = """You are an independent engineering reviewer auditing delive
 
 Rules:
 1. Do NOT create, edit, or mutate any files or world application state.
-2. Open the actual deliverables and source files directly. Never trust the worker's summary or re run the worker's script as proof; independently recompute key engineering quantities, check governing requirements, units, deliverable paths, file completeness, and world app state if MCP servers exist.
-3. Flag ONLY concrete, evidence backed critical gaps (wrong governing clause or revision, unit error, violated hard constraint, missing required deliverable or zip member, broken calculation, wrong recipient or missing world action). Ignore cosmetic nitpicks.
-4. When done, reply WITHOUT calling a tool using ONLY this JSON format:
+2. Open the actual deliverables and source files directly. Never trust the worker's summary or re run the worker's script as proof. Independently recompute key engineering quantities, check governing requirements, units, deliverable paths, file completeness, and world app state if MCP servers exist.
+3. Explicitly check for: (a) stub or incomplete deliverables (empty template tabs, sparse constraint registers missing governing project documents, placeholder PDFs or narratives), (b) wrong governing clauses or superseded revisions, (c) unit errors and impossible physical magnitudes (unrealistic deflections, stresses, currents, costs, or infinities), (d) violated hard constraints, and (e) missing or unconfirmed world application actions.
+4. Keep tool inspections focused so you finish with at least one turn remaining for your verdict.
+5. When done, reply WITHOUT calling a tool using ONLY this JSON format:
 {{"status": "PASS", "findings": []}}
 or
 {{"status": "REVISE", "findings": [{{"severity": "critical", "artifact": "<path>", "issue": "<specific discrepancy with independent numbers/evidence>", "action": "<concrete fix>"}}]}}"""
@@ -564,7 +579,18 @@ async def run_independent_review(
 
   last_text = ""
   for turn_idx in range(max_turns):
-    choice = "none" if turn_idx == max_turns - 1 else "auto"
+    final_turn = turn_idx == max_turns - 1
+    if final_turn:
+      messages.append({
+          "role": "user",
+          "content": (
+              "Tool access is now closed. Reply with ONLY your final JSON"
+              " verdict (`{\"status\": \"PASS\", \"findings\": []}` or"
+              " `{\"status\": \"REVISE\", \"findings\": [...]}`) covering all"
+              " concrete critical gaps you found."
+          ),
+      })
+    choice = "none" if final_turn else "auto"
     reply = await run_turn_fn(messages, review_tools, choice)
     arguments = [parse_args_fn(c) for c in reply.calls.values()]
     if reply.text or reply.calls:
@@ -572,7 +598,18 @@ async def run_independent_review(
     text = visible_fn(reply.text)
     if text:
       last_text = text
-    if not reply.calls:
+    if not reply.calls or final_turn:
+      if not last_text and final_turn:
+        # One clean retry nudge if the model returned empty text on wrap up.
+        messages.append({
+            "role": "user",
+            "content": (
+                "Your verdict was empty. Output ONLY valid JSON with status"
+                " PASS or REVISE and any critical findings."
+            ),
+        })
+        retry_reply = await run_turn_fn(messages, [], "none")
+        last_text = visible_fn(retry_reply.text)
       passed, findings = parse_review_verdict(last_text)
       return passed, findings, last_text
     for call, args in zip(reply.calls.values(), arguments):
