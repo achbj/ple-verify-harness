@@ -234,6 +234,30 @@ async def check_consequential_action(
   return None
 
 
+async def missing_requested_deliverables(
+    toolbox: tools.ToolBox, requested: list[str]
+) -> list[str]:
+  """Returns requested deliverable paths that are currently missing or zero byte."""
+  if not requested:
+    return []
+  script = (
+      "import json, os, sys\n"
+      "paths = json.loads(sys.argv[1])\n"
+      "missing = [p for p in paths if not (os.path.isfile(p) and os.path.getsize(p) > 0)]\n"
+      "print(json.dumps(missing))\n"
+  )
+  cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(requested))}"
+  res = await toolbox.session.exec(cmd, timeout_sec=15)
+  if res["exit_code"] == 0:
+    try:
+      out = json.loads(res["output"].strip().splitlines()[-1])
+      if isinstance(out, list):
+        return [p for p in out if isinstance(p, str)]
+    except (ValueError, IndexError):
+      pass
+  return list(requested)
+
+
 async def snapshot_counterfactual(
     toolbox: tools.ToolBox, label: str = "v1"
 ) -> dict[str, Any]:
