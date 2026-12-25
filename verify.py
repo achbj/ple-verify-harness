@@ -284,15 +284,99 @@ print(json.dumps(meta))
 
 
 DETERMINISTIC_CHECK_SCRIPT = r"""
-import ast, io, json, os, shutil, sys, zipfile
+import ast, csv, io, json, math, os, re, shutil, sys, zipfile
 
 files = json.loads(sys.argv[1])
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|PLACEHOLDER|INSERT\s+HERE|LOREM\s+IPSUM|XXX+)\b", re.I)
+ENG_NUM_COL_RE = re.compile(
+    r"(drop|ampacity|shear|moment|drift|deflect|cost|load|stress|flow|press|power|loss|ratio|util|voltage|current|capacity|force|sett|factor)",
+    re.I,
+)
 critical = []
 warnings = []
 checked = []
 
-def check_xlsx_bytes(label, raw):
+# Discover workspace template .xlsx files (if any) for schema completeness checks.
+template_schemas = {}
+try:
+    import openpyxl as _ox
+    for root_cand in [os.getcwd(), "/filesystem", "/app/files"]:
+        if not os.path.isdir(root_cand):
+            continue
+        for cur, dirs, names in os.walk(root_cand):
+            dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".venv", ".apps_data", "output", "submission"}]
+            if os.path.basename(cur).lower() == "templates":
+                for fn in names:
+                    if fn.lower().endswith(".xlsx"):
+                        tp = os.path.join(cur, fn)
+                        try:
+                            twb = _ox.load_workbook(tp, data_only=False, read_only=True)
+                            key = fn.lower().replace("_template", "").replace("-template", "")
+                            template_schemas[key] = list(twb.sheetnames)
+                            twb.close()
+                        except Exception:
+                            pass
+except Exception:
+    pass
+
+def check_table_sanity(label, headers, data_rows):
+    if not data_rows:
+        return
+    # Scan for explicit placeholder strings.
+    placeholder_hits = []
+    for r_idx, row in enumerate(data_rows[:200], 1):
+        for c_idx, val in enumerate(row):
+            if isinstance(val, str) and PLACEHOLDER_RE.search(val):
+                placeholder_hits.append(f"R{r_idx}C{c_idx + 1}={val[:30]!r}")
+    if placeholder_hits:
+        critical.append(f"{label}: placeholder text detected ({', '.join(placeholder_hits[:6])})")
+
+    # Check numeric columns for NaN/Inf or suspicious constant values across >= 6 rows.
+    if len(data_rows) >= 6:
+        ncols = max((len(r) for r in data_rows), default=0)
+        for c_idx in range(ncols):
+            col_name = str(headers[c_idx]) if c_idx < len(headers) and headers[c_idx] is not None else ""
+            nums = []
+            for row in data_rows:
+                if c_idx >= len(row):
+                    continue
+                v = row[c_idx]
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if math.isnan(v) or math.isinf(v):
+                        critical.append(f"{label}: non finite numeric value ({v}) in column {col_name or c_idx + 1}")
+                        nums = []
+                        break
+                    nums.append(float(v))
+                elif isinstance(v, str):
+                    try:
+                        fv = float(v.strip())
+                        if math.isnan(fv) or math.isinf(fv):
+                            critical.append(f"{label}: non finite numeric value ({v}) in column {col_name or c_idx + 1}")
+                            nums = []
+                            break
+                        nums.append(fv)
+                    except ValueError:
+                        pass
+            if len(nums) >= 6 and ENG_NUM_COL_RE.search(col_name):
+                uniq = set(round(x, 6) for x in nums)
+                if len(uniq) == 1 and next(iter(uniq)) != 0.0:
+                    critical.append(
+                        f"{label}: column {col_name!r} has identical constant value {nums[0]} across all {len(nums)} rows (possible placeholder or hardcoded stub)"
+                    )
+
+def check_csv_bytes(label, raw):
+    try:
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8", "replace"))))
+    except Exception as exc:
+        critical.append(f"{label}: invalid csv ({exc})")
+        return
+    if len(rows) <= 1:
+        critical.append(f"{label}: csv has <=1 row (empty or header only)")
+        return
+    check_table_sanity(label, rows[0], rows[1:])
+
+def check_xlsx_bytes(label, raw, basename=""):
     try:
         import openpyxl
     except ImportError:
@@ -303,6 +387,16 @@ def check_xlsx_bytes(label, raw):
     except Exception as exc:
         critical.append(f"{label}: invalid xlsx workbook ({exc})")
         return
+
+    base_key = basename.lower()
+    if base_key in template_schemas:
+        expected_sheets = template_schemas[base_key]
+        missing_sheets = [s for s in expected_sheets if s not in wb_frm.sheetnames]
+        if missing_sheets:
+            critical.append(
+                f"{label}: missing required template sheet(s): {', '.join(missing_sheets)}"
+            )
+
     err_cells = []
     uncached_formulas = 0
     populated_sheets = {}
@@ -310,15 +404,22 @@ def check_xlsx_bytes(label, raw):
         ws_f = wb_frm[sheet_name]
         ws_v = wb_val[sheet_name]
         non_empty_rows = 0
+        headers = []
+        data_rows = []
         for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
             if any(v is not None and str(v).strip() != "" for v in row_f):
                 non_empty_rows += 1
+                if not headers:
+                    headers = list(row_f)
+                else:
+                    data_rows.append([vv if vv is not None else vf for vf, vv in zip(row_f, row_v)])
             for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
                 if isinstance(vv, str) and any(e in vv for e in EXCEL_ERRORS):
                     err_cells.append(f"{sheet_name}!R{r_idx}C{c_idx}={vv}")
                 if isinstance(vf, str) and vf.startswith("=") and vv is None:
                     uncached_formulas += 1
         populated_sheets[sheet_name] = non_empty_rows
+        check_table_sanity(f"{label}[{sheet_name}]", headers, data_rows)
     wb_val.close()
     wb_frm.close()
     if err_cells:
@@ -328,6 +429,12 @@ def check_xlsx_bytes(label, raw):
         critical.append(
             f"{label}: workbook sheet(s) appear empty or header only (<=1 populated row): {', '.join(empty_sheets[:8])}"
         )
+    if "register" in base_key and populated_sheets:
+        max_rows = max(populated_sheets.values())
+        if max_rows <= 4:
+            critical.append(
+                f"{label}: constraint register has only {max(0, max_rows - 1)} data row(s); extract all governing project requirements before finishing"
+            )
     if uncached_formulas > 0:
         lo = shutil.which("libreoffice") or shutil.which("soffice")
         hint = " (libreoffice is available to recalculate and save cached values)" if lo else ""
@@ -345,6 +452,7 @@ def check_one(path):
         critical.append(f"{path}: file is 0 bytes")
         return
     ext = os.path.splitext(path)[1].lower()
+    base = os.path.basename(path)
     if ext == ".json":
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -357,9 +465,12 @@ def check_one(path):
                 ast.parse(fh.read(), filename=path)
         except SyntaxError as exc:
             critical.append(f"{path}: Python syntax error line {exc.lineno}: {exc.msg}")
+    elif ext == ".csv":
+        with open(path, "rb") as fh:
+            check_csv_bytes(path, fh.read())
     elif ext == ".xlsx":
         with open(path, "rb") as fh:
-            check_xlsx_bytes(path, fh.read())
+            check_xlsx_bytes(path, fh.read(), basename=base)
     elif ext == ".docx":
         try:
             with zipfile.ZipFile(path) as zf:
@@ -373,6 +484,11 @@ def check_one(path):
             head = fh.read(5)
         if head != b"%PDF-":
             critical.append(f"{path}: does not start with %PDF- header")
+        elif sz < 1500:
+            critical.append(f"{path}: PDF is only {sz} bytes (likely empty placeholder)")
+    elif ext == ".md":
+        if sz < 400 and ("design_basis" in base.lower() or "memo" in base.lower() or "report" in base.lower()):
+            warnings.append(f"{path}: engineering document is very short ({sz} bytes)")
     elif ext == ".ifc":
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             head = fh.read(256)
@@ -394,16 +510,22 @@ def check_one(path):
                         )
                     for member in names:
                         mext = os.path.splitext(member)[1].lower()
+                        mbase = os.path.basename(member)
+                        mraw = zf.read(member)
                         if mext == ".xlsx":
-                            check_xlsx_bytes(f"{path}:{member}", zf.read(member))
+                            check_xlsx_bytes(f"{path}:{member}", mraw, basename=mbase)
+                        elif mext == ".csv":
+                            check_csv_bytes(f"{path}:{member}", mraw)
+                        elif mext == ".pdf" and len(mraw) < 1500:
+                            critical.append(f"{path}:{member}: PDF is only {len(mraw)} bytes (likely placeholder)")
                         elif mext == ".json":
                             try:
-                                json.loads(zf.read(member).decode("utf-8"))
+                                json.loads(mraw.decode("utf-8"))
                             except Exception as exc:
                                 critical.append(f"{path}:{member}: invalid JSON ({exc})")
                         elif mext == ".py":
                             try:
-                                ast.parse(zf.read(member).decode("utf-8"), filename=member)
+                                ast.parse(mraw.decode("utf-8"), filename=member)
                             except SyntaxError as exc:
                                 critical.append(f"{path}:{member}: Python syntax error line {exc.lineno}")
         except Exception as exc:
@@ -416,10 +538,17 @@ print(json.dumps({"critical": critical, "warnings": warnings, "checked": checked
 """
 
 
+OPTIMIZATION_HINT_RE = re.compile(
+    r"\b(constraint\s+register|minimiz|cost|life.cycle|clash.free|sizing|routing|diaphragm|foundation|deck\s+design|conveyance)\b",
+    re.I,
+)
+
+
 async def run_deterministic_checks(
     toolbox: tools.ToolBox,
+    enforce_incumbent: bool = False,
 ) -> VerificationReport:
-  """Runs zero token structural, syntax, Excel, target path, and action register checks."""
+  """Runs zero token structural, syntax, template, placeholder, Excel, target path, and action register checks."""
   files = await discover_deliverable_files(toolbox)
   requested = extract_requested_deliverables(toolbox.session.instruction)
   for req in requested:
@@ -460,6 +589,19 @@ async def run_deterministic_checks(
         f"feasible incumbent #{best.candidate_id} ({best.label}) was saved at"
         f" evidence rev {best.evidence_revision} before newer evidence rev"
         f" {toolbox.state.evidence_revision}; confirm checks still pass"
+    )
+  elif (
+      enforce_incumbent
+      and best is None
+      and OPTIMIZATION_HINT_RE.search(toolbox.session.instruction or "")
+      and any(f.endswith((".zip", ".ifc", ".py", ".xlsx", ".csv")) for f in files)
+  ):
+    critical.append(
+        "no verified feasible incumbent has been saved with"
+        " `checkpoint_incumbent`: run a standalone Python check verifying all"
+        " hard constraints and physical magnitudes, checkpoint the passing"
+        " candidate, and check whether objective cost or performance can be"
+        " improved without breaking any hard constraint"
     )
 
   return VerificationReport(
@@ -561,12 +703,25 @@ async def run_independent_review(
           and toolbox.mcp[t["function"]["name"]][2] == "observation"
       )
   ]
+  visual_audit_note = ""
+  if (
+      toolbox.enable_vision
+      and toolbox.state.visual_source_files
+      and not toolbox.state.visual_inspections
+  ):
+    visual_audit_note = (
+        f"\nNote: The worker performed 0 visual inspections despite"
+        f" {len(toolbox.state.visual_source_files)} drawing/PDF/CAD files in"
+        " the workspace. Visually spot check key drawings or rendered"
+        " deliverables using `inspect_visual`."
+    )
   prompt = (
       "## Original Task\n"
       f"{task_instruction}\n\n"
       "## Worker Summary\n"
       f"{worker_summary[:4000]}\n\n"
-      f"{toolbox.state.compact_summary()}\n\n"
+      f"{toolbox.state.compact_summary()}"
+      f"{visual_audit_note}\n\n"
       "Audit the deliverables independently and return the JSON verdict."
   )
   messages: list[dict[str, Any]] = [

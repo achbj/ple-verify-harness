@@ -712,7 +712,14 @@ class EngineeringAgent:
               await verify.snapshot_counterfactual(self.toolbox, label="v1")
               self.telemetry.counterfactual_saved = True
 
-            report = await verify.run_deterministic_checks(self.toolbox)
+            report = await verify.run_deterministic_checks(
+                self.toolbox,
+                enforce_incumbent=(
+                    det_repairs == 0
+                    and self.telemetry.tool_calls >= 3
+                    and self._has_budget_for_repair()
+                ),
+            )
             if (
                 not report.ok
                 and det_repairs < self.cfg.max_deterministic_repairs
@@ -725,6 +732,14 @@ class EngineeringAgent:
               )
               nudges, head = 0, ""
               continue
+            # Protect verified feasible incumbent if final checks failed with no repair budget left.
+            if not report.ok:
+              best = self.toolbox.state.best_feasible_incumbent()
+              if best is not None:
+                await verify.restore_incumbent(self.toolbox, best)
+                await self.session.log(
+                    f"restored verified feasible incumbent #{best.candidate_id} ({best.label})"
+                )
 
             # Selective fresh context independent review (at most once).
             if (

@@ -108,6 +108,26 @@ class VerifyTests(unittest.TestCase):
     finally:
       session.cleanup()
 
+  def test_placeholder_constant_column_and_incumbent_enforcement(self) -> None:
+    session = FakeSession(
+        instruction="Minimize cable cost and produce wire_schedule.csv."
+    )
+    try:
+      tb = tools.ToolBox(session)
+      rows = ["circuit,corrected_ampacity_a,drop_v"] + [
+          f"C{i},200,1.0" for i in range(1, 9)
+      ]
+      asyncio.run(tb.write_file("wire_schedule.csv", "\n".join(rows)))
+      report = asyncio.run(
+          verify.run_deterministic_checks(tb, enforce_incumbent=True)
+      )
+      self.assertFalse(report.ok)
+      joined = "\n".join(report.critical_issues)
+      self.assertIn("identical constant value", joined)
+      self.assertIn("checkpoint_incumbent", joined)
+    finally:
+      session.cleanup()
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -269,6 +269,8 @@ class ProjectState:
     self.actions: dict[str, ActionRecord] = {}
     self.touched_files: list[str] = []
     self.saved_images: list[str] = []
+    self.visual_inspections: list[str] = []
+    self.visual_source_files: list[str] = []
     self.bootstrap_summary: str = ""
     self.trivial_task: bool = False
     self.start_marker_path: str = f"{SCRATCH_ROOT}/.task_start"
@@ -782,6 +784,22 @@ class ToolBox:
     total = data.get("total_files", len(files))
     pkgs = ", ".join(data.get("python_packages") or []) or "none detected"
     bins = ", ".join(data.get("cli_tools") or []) or "none detected"
+    visual_exts = (".pdf", ".dxf", ".dwg", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".ifc")
+    visual_files = [
+        f["path"]
+        for f in files
+        if str(f.get("path", "")).lower().endswith(visual_exts)
+    ]
+    self.state.visual_source_files = visual_files
+    visual_note = ""
+    if visual_files:
+      sample_vis = ", ".join(visual_files[:12])
+      extra_vis = f" (+{len(visual_files) - 12} more)" if len(visual_files) > 12 else ""
+      visual_note = (
+          f"\nVisual / drawing / CAD sources ({len(visual_files)}): "
+          f"{sample_vis}{extra_vis}"
+          "\n  -> Use `inspect_visual` (with `page` and zoomed `crop_box`) on key drawings, plan sheets, title blocks, and schedules rather than relying on raw text extraction alone."
+      )
     preview_lines = [
         f"  {f['path']} ({f['bytes']} B)" for f in files[:45]
     ]
@@ -794,7 +812,8 @@ class ToolBox:
         "\n\n## Preflight Workspace Inventory (Deterministic)\n"
         f"Roots: {', '.join(data.get('roots') or [])}\n"
         f"Python packages: {pkgs}\n"
-        f"CLI tools: {bins}\n"
+        f"CLI tools: {bins}"
+        f"{visual_note}\n"
         "Files:\n"
         + "\n".join(preview_lines)
     )
@@ -1249,6 +1268,8 @@ print(json.dumps({"ok": True, "path": out_png, "bytes": os.path.getsize(out_png)
         + question
     )
     answer = await self.vision_callback(b64, mime, prompt)
+    if resolved not in self.state.visual_inspections:
+      self.state.visual_inspections.append(resolved)
     return (
         f"[visual inspection of {resolved}"
         + (f" p.{page_num}" if page else "")
