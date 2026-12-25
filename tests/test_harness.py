@@ -213,6 +213,12 @@ class HarnessContractTests(unittest.TestCase):
     self.assertIn("invalid JSON", res)
     self.assertEqual(call["arguments"], "{}")
 
+  def test_visible_strips_think_and_gemma_thought_blocks(self) -> None:
+    self.assertEqual(harness.visible("<think>abc</think>Done"), "Done")
+    self.assertEqual(
+        harness.visible("<thought>reasoning here</thought>OK"), "OK"
+    )
+
   def test_claude_cache_markers_non_mutating(self) -> None:
     msgs = [
         {"role": "system", "content": "sys"},

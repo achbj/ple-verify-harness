@@ -240,8 +240,10 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
 
 
 def visible(text: str) -> str:
-  """Strips inline `<think>...</think>` blocks."""
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  """Strips inline `<think>...</think>` and `<thought>...</thought>` blocks."""
+  return re.sub(
+      r"<(think|thought)>.*?(</\1>|$)", "", text or "", flags=re.S
+  ).strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
