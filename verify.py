@@ -389,7 +389,7 @@ def check_table_sanity(label, headers, data_rows):
                         f"{label}: column {col_name!r} has identical constant value {nums[0]} across all {len(nums)} rows (possible placeholder or hardcoded stub)"
                     )
 
-def check_csv_bytes(label, raw):
+def check_csv_bytes(label, raw, basename=""):
     try:
         rows = list(csv.reader(io.StringIO(raw.decode("utf-8", "replace"))))
     except Exception as exc:
@@ -398,7 +398,17 @@ def check_csv_bytes(label, raw):
     if len(rows) <= 1:
         critical.append(f"{label}: csv has <=1 row (empty or header only)")
         return
-    check_table_sanity(label, rows[0], rows[1:])
+    data_rows = [r for r in rows[1:] if any(str(v).strip() for v in r)]
+    check_table_sanity(label, rows[0], data_rows)
+    if "register" in basename.lower():
+        if len(data_rows) < 16:
+            critical.append(
+                f"{label}: constraint register has only {len(data_rows)} data row(s); extract every active governing hard and soft requirement from all project documents without citing superseded or cancelled documents"
+            )
+        elif len(data_rows) < 25:
+            warnings.append(
+                f"{label}: constraint register has {len(data_rows)} data rows; double check that every active requirement used in calculations is registered and no superseded documents are cited"
+            )
 
 def check_xlsx_bytes(label, raw, basename=""):
     try:
@@ -454,10 +464,14 @@ def check_xlsx_bytes(label, raw, basename=""):
             f"{label}: workbook sheet(s) appear empty or header only (<=1 populated row): {', '.join(empty_sheets[:8])}"
         )
     if "register" in base_key and populated_sheets:
-        max_rows = max(populated_sheets.values())
-        if max_rows <= 4:
+        data_count = max(0, max(populated_sheets.values()) - 1)
+        if data_count < 16:
             critical.append(
-                f"{label}: constraint register has only {max(0, max_rows - 1)} data row(s); extract all governing project requirements before finishing"
+                f"{label}: constraint register has only {data_count} data row(s); extract every active governing hard and soft requirement from all project documents without citing superseded or cancelled documents"
+            )
+        elif data_count < 25:
+            warnings.append(
+                f"{label}: constraint register has {data_count} data rows; double check that every active requirement used in calculations is registered and no superseded documents are cited"
             )
     if uncached_formulas > 0:
         lo = shutil.which("libreoffice") or shutil.which("soffice")
@@ -491,7 +505,7 @@ def check_one(path):
             critical.append(f"{path}: Python syntax error line {exc.lineno}: {exc.msg}")
     elif ext == ".csv":
         with open(path, "rb") as fh:
-            check_csv_bytes(path, fh.read())
+            check_csv_bytes(path, fh.read(), basename=base)
     elif ext == ".xlsx":
         with open(path, "rb") as fh:
             check_xlsx_bytes(path, fh.read(), basename=base)
@@ -539,7 +553,7 @@ def check_one(path):
                         if mext == ".xlsx":
                             check_xlsx_bytes(f"{path}:{member}", mraw, basename=mbase)
                         elif mext == ".csv":
-                            check_csv_bytes(f"{path}:{member}", mraw)
+                            check_csv_bytes(f"{path}:{member}", mraw, basename=mbase)
                         elif mext == ".pdf" and len(mraw) < 1500:
                             critical.append(f"{path}:{member}: PDF is only {len(mraw)} bytes (likely placeholder)")
                         elif mext == ".json":

@@ -681,7 +681,7 @@ class EngineeringAgent:
         },
     ]
 
-    nudges, head = 0, ""
+    nudges, mid_task_nudges, head = 0, 0, ""
     det_repairs = 0
     review_done = False
 
@@ -734,6 +734,56 @@ class EngineeringAgent:
             })
             continue
 
+          # Guard against premature mid task narration exits when requested deliverables are still missing.
+          if (
+              not self.toolbox.state.trivial_task
+              and self._requested_deliverables
+              and mid_task_nudges < 6
+              and self._has_budget_for_repair()
+          ):
+            missing_now = await verify.missing_requested_deliverables(
+                self.toolbox, self._requested_deliverables
+            )
+            if missing_now:
+              mid_task_nudges += 1
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      "You replied without a tool call, but required"
+                      " deliverable(s) STILL DO NOT EXIST on disk:\n"
+                      + "\n".join(f"- {p}" for p in missing_now)
+                      + "\n\nDo not stop or narrate next steps without tool"
+                      " calls. Call a tool immediately to build, verify, and"
+                      " package these required deliverables on disk."
+                  ),
+              })
+              nudges, head = 0, ""
+              continue
+
+          if (
+              not self.toolbox.state.trivial_task
+              and not self._requested_deliverables
+              and mid_task_nudges < 3
+              and self._has_budget_for_repair()
+              and len(text) < 240
+              and re.match(
+                  r"^(let me|i will|i'll|next[, ]|now let(?:'s| me)|now i will)\b",
+                  text.strip(),
+                  re.I,
+              )
+          ):
+            mid_task_nudges += 1
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "You described your next step without calling a tool."
+                    " Execute that tool call now and continue until all"
+                    " deliverables and verified actions are complete."
+                ),
+            })
+            nudges, head = 0, ""
+            continue
+
           # Pre completion verification gate (skipped on trivial smoke tasks).
           if self.cfg.enable_verifier and not self.toolbox.state.trivial_task:
             if not self.telemetry.counterfactual_saved:
@@ -778,10 +828,18 @@ class EngineeringAgent:
                     f"restored verified feasible incumbent #{best.candidate_id} ({best.label})"
                 )
 
-            # Selective fresh context independent review (at most once).
+            # Selective fresh context independent review (at most once; skip if requested deliverables still missing).
+            missing_for_review = (
+                await verify.missing_requested_deliverables(
+                    self.toolbox, self._requested_deliverables
+                )
+                if self._requested_deliverables
+                else []
+            )
             if (
                 self.cfg.enable_reviewer
                 and not review_done
+                and not missing_for_review
                 and self.telemetry.tool_calls >= 3
                 and self._has_budget_for_review()
             ):

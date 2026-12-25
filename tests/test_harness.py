@@ -461,6 +461,84 @@ class HarnessContractTests(unittest.TestCase):
     finally:
       session.cleanup()
 
+  def test_mid_task_narration_without_tool_call_does_not_exit_or_burn_reviewer(
+      self,
+  ) -> None:
+    session = FakeSession(
+        instruction=(
+            "Complete cable sizing and write your deliverable to"
+            " /filesystem/project/output/submission.zip for grading."
+        )
+    )
+    try:
+      out_zip = os.path.join(session.workdir, "submission.zip")
+      # Patch requested deliverables to temp zip after init via instruction path.
+      session.instruction = (
+          f"Complete cable sizing and write your deliverable to {out_zip}."
+      )
+      # Turn 1: worker narrates next step without calling a tool while zip is missing.
+      s1 = [
+          _chunk(
+              content="Let me check the temperature table precisely.",
+              finish_reason="stop",
+              usage=_usage(),
+          )
+      ]
+      # Turn 2: worker obeys continuation nudge and creates zip.
+      s2 = [
+          _chunk(
+              tool_calls=[
+                  _tc_part(
+                      0,
+                      "c1",
+                      "bash",
+                      json.dumps({
+                          "command": (
+                              "python3 -c \"import zipfile; "
+                              f"zf=zipfile.ZipFile({out_zip!r},'w'); "
+                              "zf.writestr('summary.txt','ok'); zf.close()\""
+                          )
+                      }),
+                  )
+              ],
+              finish_reason="tool_calls",
+              usage=_usage(),
+          )
+      ]
+      # Turn 3: worker finishes cleanly.
+      s3 = [
+          _chunk(
+              content=f"Done. Packaged {out_zip}.",
+              finish_reason="stop",
+              usage=_usage(),
+          )
+      ]
+      mock = MockNeonClient([s1, s2, s3])
+      cfg = harness.Config(
+          model="gemini-4-neon",
+          base_url="http://mock",
+          api_key="none",
+          effort="xhigh",
+          reviewer_effort="high",
+          vision_effort="medium",
+          max_output_tokens=65536,
+          compact_at_tokens=280000,
+          max_model_calls=20,
+          finish_margin_sec=60,
+          enable_bootstrap=False,
+          enable_vision=False,
+          enable_verifier=True,
+          enable_reviewer=True,
+      )
+      agent = harness.EngineeringAgent(session, cfg, client=mock)
+      final = asyncio.run(agent.run())
+      self.assertTrue(os.path.isfile(out_zip))
+      self.assertIn("Packaged", final)
+      self.assertFalse(agent.telemetry.reviewer_triggered)
+      self.assertEqual(agent.telemetry.deterministic_repairs, 0)
+    finally:
+      session.cleanup()
+
 
 if __name__ == "__main__":
   unittest.main()
