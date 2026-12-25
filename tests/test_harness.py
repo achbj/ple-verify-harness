@@ -421,7 +421,7 @@ class HarnessContractTests(unittest.TestCase):
           vision_effort="medium",
           max_output_tokens=65536,
           compact_at_tokens=280000,
-          max_model_calls=40,
+          max_model_calls=100,
           finish_margin_sec=60,
           enable_bootstrap=False,
           enable_vision=False,
@@ -436,22 +436,22 @@ class HarnessContractTests(unittest.TestCase):
       agent.messages = [
           {"role": "tool", "tool_call_id": "t1", "content": "ok"}
       ]
-      # At 50% call budget with missing deliverable -> Stage 1 pacing milestone fires.
-      agent.telemetry.model_calls = 20
-      asyncio.run(agent._append_turn_status(["bash:ls"]))
+      # At 36% call budget with missing deliverable -> Stage 1 pacing milestone fires.
+      agent.telemetry.model_calls = 36
+      asyncio.run(agent._append_turn_status(["bash:aaa"]))
       self.assertIn("PACING MILESTONE", agent.messages[-1]["content"])
 
-      # At 75% call budget with still missing deliverable -> Stage 2 hard packaging deadline fires.
+      # At 52% call budget with still missing deliverable -> Stage 2 hard packaging deadline fires.
       agent.messages.append({"role": "tool", "tool_call_id": "t2", "content": "ok"})
-      agent.telemetry.model_calls = 30
-      asyncio.run(agent._append_turn_status(["bash:cat"]))
+      agent.telemetry.model_calls = 52
+      asyncio.run(agent._append_turn_status(["bash:bbb"]))
       self.assertIn("HARD PACKAGING DEADLINE", agent.messages[-1]["content"])
 
       # Once deliverable file exists and is non empty -> deadline alert clears.
       pathlib.Path(agent._requested_deliverables[0]).write_bytes(b"PK\x05\x06" + b"\x00" * 18)
       agent.messages.append({"role": "tool", "tool_call_id": "t3", "content": "ok"})
-      agent.telemetry.model_calls = 31
-      asyncio.run(agent._append_turn_status(["bash:ls"]))
+      agent.telemetry.model_calls = 53
+      asyncio.run(agent._append_turn_status(["bash:ccc"]))
       self.assertNotIn("HARD PACKAGING DEADLINE", agent.messages[-1]["content"])
     finally:
       session.cleanup()

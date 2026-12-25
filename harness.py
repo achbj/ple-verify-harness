@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -108,7 +109,7 @@ Engineering operating rules:
 2. Record critical governing limits, design values, units, and source locations with `record_evidence` as you confirm them so facts remain grounded across long sessions.
 3. Compute all quantities with Python code rather than mental math. Check units explicitly. Run short one off inspection scripts inline via `bash` (`python3 - << 'EOF'`) instead of spending two tool calls to write and execute temporary scripts. Use `inspect_visual` on PDF plan sheets, CAD previews, drawings, and rendered deliverables whenever layout, callouts, or redlines matter.
 4. For constrained optimization problems, build a standalone Python check script from governing requirements, reach a verified feasible design first (zero hard constraint violations), save it with `checkpoint_incumbent`, and only then search for objective improvements (cost, weight, loss, clearance) without regressing feasibility.
-5. Follow a deliverable first workflow: once core calculations pass, immediately write and package a complete working v1 of every requested deliverable at the exact requested path (such as `submission.zip`) and call `checkpoint_incumbent` before spending extra calls on secondary sweeps or refinements. For `submission.zip` and `checks-judge` tasks, put complete technical justification inside the deliverable files, not only in the closing reply. For spreadsheets, confirm zero Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`).
+5. Follow a deliverable first workflow: once core calculations pass, immediately write ONE self contained build script (avoid fragile cross script imports), syntax check and execute it in one bash call to generate every requested deliverable at the exact requested path (such as `submission.zip`), and call `checkpoint_incumbent` before spending extra calls on secondary sweeps or refinements. For `submission.zip` and `checks-judge` tasks, put complete technical justification inside the deliverable files, not only in the closing reply. For spreadsheets, confirm zero Excel formula errors (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`).
 6. For world application tasks with MCP tools, inspect current application state before mutating it, verify recipients, IDs, and attachments before consequential actions, and query history after any timeout rather than blindly retrying.
 7. Before finishing, re open and inspect every deliverable. Reply without calling a tool with a concise engineering summary listing every deliverable path, key verified values, and confirmed world actions.
 8. Time budget: about {minutes} minutes remaining (tracked after tool results).{call_note}"""
@@ -792,7 +793,10 @@ class EngineeringAgent:
         turn_sigs: list[str] = []
         for call, args in zip(reply.calls.values(), arguments):
           self.telemetry.tool_calls += 1
-          turn_sigs.append(f"{call['name']}:{call['arguments'][:120]}")
+          arg_sig = hashlib.sha1(
+              (call.get("arguments") or "").encode("utf-8", "replace")
+          ).hexdigest()[:16]
+          turn_sigs.append(f"{call['name']}:{arg_sig}")
           result = (
               await self.toolbox.dispatch(call["name"], args)
               if isinstance(args, dict)
@@ -855,16 +859,10 @@ class EngineeringAgent:
     frac_used = max(call_frac, time_frac)
 
     if not self.toolbox.state.trivial_task:
-      stage2 = (
-          frac_used >= 0.68
-          or (rem is not None and rem <= 18)
-          or (left is not None and left <= 2700)
+      stage2 = frac_used >= 0.50 or (
+          left is not None and left <= max(900.0, self.finish_margin * 4.0)
       )
-      stage1 = (
-          frac_used >= 0.45
-          or (rem is not None and rem <= 28)
-          or (left is not None and left <= 5400)
-      )
+      stage1 = frac_used >= 0.35
       if stage2:
         missing = await verify.missing_requested_deliverables(
             self.toolbox, self._requested_deliverables
@@ -873,13 +871,15 @@ class EngineeringAgent:
           notes.append(
               "HARD PACKAGING DEADLINE: required deliverable(s) STILL MISSING"
               f" on disk: {', '.join(missing)}. Stop exploratory reads and"
-              " secondary sweeps immediately; write and execute your packaging"
-              " script NOW so verification and independent review can run"
+              " secondary sweeps immediately; write and execute ONE self"
+              " contained packaging script NOW so deliverables exist on disk"
+              " with budget left for verification and independent review"
           )
-        elif rem is not None and rem <= 12:
+        elif rem is not None and rem <= 18:
           notes.append(
               "Deliverables exist on disk; finish verification and reply"
-              " without tools soon so the independent reviewer has budget"
+              " without tools soon so deterministic checks and the independent"
+              " reviewer have budget to run"
           )
         self._pacing_stage = 2
       elif stage1 and self._pacing_stage < 1:
@@ -891,12 +891,12 @@ class EngineeringAgent:
             and not self.toolbox.state.touched_files
         ):
           notes.append(
-              "PACING MILESTONE (~50% budget used): move from exploration to"
-              " generating a complete working v1 of every required deliverable"
-              " on disk now and call checkpoint_incumbent once feasible"
+              "PACING MILESTONE: move from exploration to generating a complete"
+              " working v1 of every required deliverable on disk now and call"
+              " checkpoint_incumbent once feasible"
           )
         self._pacing_stage = 1
-      if rem is not None and rem <= 6:
+      if rem is not None and rem <= 8:
         notes.append(
             "FINAL RESERVE: finish packaging and reply without tools now"
         )
