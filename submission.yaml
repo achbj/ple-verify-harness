@@ -14,7 +14,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "none"
-  MAX_OUTPUT_TOKENS: "16384"
+  MAX_OUTPUT_TOKENS: "32768"
   COMPACT_AT_TOKENS: "160000"
   MAX_MODEL_CALLS: "115"
   ENABLE_BOOTSTRAP: "1"
