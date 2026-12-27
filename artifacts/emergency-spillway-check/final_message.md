@@ -1,0 +1,18 @@
+The deliverable is complete and verified on disk. The .docx opens cleanly (LibreOffice conversion succeeded without errors).
+
+## Engineering Summary — Memo to Callaway, Spillway G-4, dated 10/31/2026
+
+**Deliverable:** `/filesystem/Memo_to_Callaway_Spillway_2026-10-31.docx` — memorandum to Garrett Nokes, VP Land Development, Callaway Land Partners (cc: Max Braddock, Sundial PM), from the Engineer of Record (Sundial Engineering & Survey, NV COA #C-3874), re: Clark County Public Works Comment G-4 (Dale Yeoman, PE, letter 10/09/2026), IP-26-100288 / FM-26-100290 / TM-22-500041.
+
+**Committed dispositions (one per question):**
+
+| # | Question | Disposition |
+|---|----------|-------------|
+| Q-1 | Can G-4 be answered with what's on C-9 today? | **NO — not in full.** Basin freeboard is stated (1.29 ft vs. 1.0 ft CCRFCD minimum) but contains an internal inconsistency: Detail 4/C-9 says crest is 0.71 ft above WSE; Basin Notes say 0.60 ft; computed from elevations it is **0.59 ft** (crest 2,858.50 ft − WSEL 2,857.91 ft). Weir sizing calculations are absent; apron is dimensioned (15 ft × 20 ft grouted rip-rap, D50 = 12 in, to natural grade elev. 2,853.00 ft) with no erosion-protection sizing basis. |
+| Q-2 | Do revisions trigger a master study amendment? | **NO — committed condition:** holding crest 2,858.50 ft, top of berm 2,859.20 ft, WSEL 2,857.91 ft, Phase 3 allocation 6.4 ac-ft, and outfall cap Q100 ≤ 78 cfs unchanged, G-4 detailing is consistency documentation per MDS §§4.4/7.3 and the CCRFCD acceptance letter of 02/28/2022. The 09/25/2026 preliminary detention calc (8.1 ac-ft, 65% impervious, 2.42 in depth) must NOT be adopted — it exceeds the accepted 6.4 ac-ft allocation by 1.7 ac-ft and would require a formal amendment. |
+| Q-3 | Spillway detail and basin notes on C-9 | Broad-crested weir, east berm, crest elev. 2,858.50 ft; length 20 ft along berm × 6 ft flow direction; 12 in × 18 in articulated concrete block over geotextile; apron 15 ft × 20 ft grouted rip-rap D50 = 12 in. Basin Notes: freeboard 1.29 ft (≥ 1.0 ft), crest 0.60 ft above WSE / 0.70 ft below berm; storage 6.4 ac-ft between bottom elev. 2,851.00 ft and WSEL 2,857.91 ft matching MDS Table 4-1. |
+| Q-4 | Where overflow ends up | Over east berm crest → grouted rip-rap apron → downstream open swale in Common-Area Parcel "E" → exits at Windmill Lane gutter line (public ROW). Separate from the piped outlet: 30 in RCP at 0.25% from the west-end outlet control structure (orifice invert 2,851.00 ft) to existing shared outfall stub at SW corner (invert 2,850.75 ft per Phase 2 as-builts) → CCRFCD regional facility at ≤ 78 cfs Q100 cap. |
+
+**Verified computations (no intermediate rounding):** basin freeboard = 2,859.20 − 2,857.91 = 1.29 ft; crest above WSE = 0.59 ft; crest-to-berm head H = 0.70 ft, H^1.5 = 0.5856620186; broad-crested weir Q = Cw·L·H^1.5 = 35.139721 cfs at Cw = 3.0, L = 20.0 ft (range 32.797073–38.653693 cfs for Cw 2.8–3.3); unit discharge q = 1.756986 cfs/ft; toe velocity ≈ (2·32.2·0.70)^0.5 = 6.714164 fps. MDS Appendix D routing: Phase 3 peak inflow 88.4 cfs; routed 100-yr outflow 27.9 cfs at WSEL 2,857.91 ft (spillway inactive under the 100-yr event); 41.5 cfs at crest 2,858.50 ft.
+
+**Required G-4 resubmittal scope** (drainage lead, due 11/22/2026 per tracker; resubmittal target 11/30/2026) is itemized in the memo, including the RFCD confirmation of no allocation change (tracker Outstanding Item 8, target 11/13/2026). All values carry units and source record names; eight governing facts are registered in the evidence register (E001–E008).

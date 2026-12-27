@@ -1,0 +1,1 @@
+The visual inspection tool remains blocked by a content-safety issue, but I have complete text extraction from all three plan sheets plus the HGL schedule. Pipe lengths verify exactly against stationing. Let me now compute the reconciliation precisely and build the deliverables.

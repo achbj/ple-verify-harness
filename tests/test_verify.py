@@ -128,6 +128,37 @@ class VerifyTests(unittest.TestCase):
     finally:
       session.cleanup()
 
+  def test_untouched_starter_deliverable_counts_as_missing(self) -> None:
+    session = FakeSession(
+        instruction="Write your deliverable to model.ifc."
+    )
+    try:
+      tb = tools.ToolBox(session)
+      tb.state.start_marker_path = os.path.join(session.workdir, ".task_start")
+      starter = os.path.join(session.workdir, "model.ifc")
+      with open(starter, "w", encoding="utf-8") as fh:
+        fh.write("ISO-10303-21;\nEND-ISO-10303-21;\n")
+      with open(tb.state.start_marker_path, "w", encoding="utf-8") as fh:
+        fh.write("start\n")
+      # Backdate starter template 60 s earlier than task start marker
+      start_m = os.path.getmtime(tb.state.start_marker_path)
+      os.utime(starter, (start_m - 60.0, start_m - 60.0))
+
+      missing_before = asyncio.run(
+          verify.missing_requested_deliverables(tb, [starter])
+      )
+      self.assertEqual(missing_before, [starter])
+
+      # Overwriting the starter deliverable marks it complete
+      asyncio.run(tb.write_file(starter, "ISO-10303-21;\n/* updated */\n"))
+      os.utime(starter, (start_m + 5.0, start_m + 5.0))
+      missing_after = asyncio.run(
+          verify.missing_requested_deliverables(tb, [starter])
+      )
+      self.assertEqual(missing_after, [])
+    finally:
+      session.cleanup()
+
 
 if __name__ == "__main__":
   unittest.main()

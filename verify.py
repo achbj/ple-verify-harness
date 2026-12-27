@@ -237,16 +237,29 @@ async def check_consequential_action(
 async def missing_requested_deliverables(
     toolbox: tools.ToolBox, requested: list[str]
 ) -> list[str]:
-  """Returns requested deliverable paths that are currently missing or zero byte."""
+  """Returns requested deliverable paths that are missing, empty, or untouched starter templates."""
   if not requested:
     return []
   script = (
       "import json, os, sys\n"
-      "paths = json.loads(sys.argv[1])\n"
-      "missing = [p for p in paths if not (os.path.isfile(p) and os.path.getsize(p) > 0)]\n"
+      "marker, paths = sys.argv[1], json.loads(sys.argv[2])\n"
+      "try:\n"
+      "    start_mtime = os.path.getmtime(marker)\n"
+      "except OSError:\n"
+      "    start_mtime = 0.0\n"
+      "missing = []\n"
+      "for p in paths:\n"
+      "    if not (os.path.isfile(p) and os.path.getsize(p) > 0):\n"
+      "        missing.append(p)\n"
+      "    elif start_mtime > 0.0 and os.path.getmtime(p) < start_mtime - 0.5:\n"
+      "        missing.append(p)\n"
       "print(json.dumps(missing))\n"
   )
-  cmd = f"python3 -c {shlex.quote(script)} {shlex.quote(json.dumps(requested))}"
+  cmd = (
+      f"python3 -c {shlex.quote(script)}"
+      f" {shlex.quote(toolbox.state.start_marker_path)}"
+      f" {shlex.quote(json.dumps(requested))}"
+  )
   res = await toolbox.session.exec(cmd, timeout_sec=15)
   if res["exit_code"] == 0:
     try:
